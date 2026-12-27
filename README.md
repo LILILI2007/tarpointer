@@ -1,12 +1,12 @@
 # Tarpointer
 
-Catch Git LFS placeholders in release tarballs before shipping them.
+Catch Git LFS placeholders in release archives before shipping them.
 Run this on the **finished artifact** after packing an npm package, Python
 sdist or source release. A clean Git checkout alone cannot tell you which
 bytes the packaging job actually used.
 
 Tarpointer scans a single uncompressed TAR or gzip TAR (.tar.gz, .tgz)
-sequentially. No extraction, network, repository, LFS server or manifest
+sequentially or a ZIP file by path. No extraction, network, repository, LFS server or manifest
 is needed.
 
 ## Install and run
@@ -18,10 +18,24 @@ to your tools directory. Use Python 3.9+ with the standard library.
 python tarpointer.py project.tar.gz
 python tarpointer.py package.tgz --json
 python tarpointer.py source.tar --allow fixtures/intentional-pointer.txt
+python tarpointer.py --zip source.zip --json
 ```
 
 For a binary-safe shell such as Bash, scan standard input with
 `python tarpointer.py - < package.tgz`. On Windows pass a file path directly.
+
+For GitHub source downloads, scan the actual downloaded ZIP. If a pointer
+is unexpected, verify the build has the asset contents and repack them.
+See [GitHub archive settings](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/managing-repository-settings/managing-git-lfs-objects-in-archives-of-your-repository)
+for how including LFS objects affects bandwidth usage.
+
+ZIP mode requires a seekable file path. It reads each entry by position
+in the central directory, including duplicate names. An exact allowance
+applies to every occurrence. Python's zipfile reads each member to EOF
+for CRC checking. Only unencrypted stored and deflated members are
+supported. ZIP limits apply to total declared uncompressed member sizes
+and entry count after reading the central directory. This is a pointer
+check for trusted artifacts, not a ZIP structure or extraction safety audit.
 
 Try a self-contained example in the extracted source directory:
 
@@ -75,8 +89,8 @@ occurrences, including duplicates. It does not estimate download size.
   members. Cannot detect absent files, other placeholder formats, or verify
   that payload bytes match a Git revision.
 - Requires two TAR end blocks, zero padding only and a valid gzip trailer
-  when compressed. ZIP, xz and bzip2 are outside scope.
-- Defaults to 4096 MiB of decompressed TAR input (adjust with --max-mib)
+  when compressed. xz and bzip2 are outside scope.
+- Defaults to 4096 MiB of decompressed input (adjust with --max-mib)
   and 200,000 entries. Metadata and findings consume memory. Use trusted
   build artifacts or isolate the process with resource limits.
 

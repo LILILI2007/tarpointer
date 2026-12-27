@@ -1,12 +1,14 @@
-"""Find Git LFS pointer files in a release tarball without extracting it."""
+"""Find Git LFS pointer files in release archives without extracting them."""
 import argparse
 import contextlib
 import gzip
 import json
 import re
+import stat
 import sys
 import tarfile
 import zlib
+import zipfile
 
 
 POINTER = re.compile(
@@ -53,6 +55,56 @@ class Limited:
         return data
 
 
+def check_member(found, path, entry, data, allowed):
+    match = POINTER.fullmatch(data.replace(b"\r\n", b"\n"))
+    if match:
+        found.append(dict(path=path, entry=entry, oid=match[1].decode("ascii"),
+                          expected_bytes=int(match[2]), allowed=path in allowed))
+
+
+def report_for(found, entries, regular):
+    issues = [p for p in found if not p["allowed"]]
+    return dict(entries=entries, regular_files=regular, pointers=found,
+                unexpected=len(issues), expected_bytes=sum(p["expected_bytes"] for p in issues))
+
+
+def scan_zip(raw, allow=(), max_mib=4096, max_entries=200000):
+    found = []
+    regular = total = 0
+    allowed = set(allow)
+    with zipfile.ZipFile(raw) as archive:
+        items = archive.infolist()
+        if len(items) > max_entries:
+            raise ValueError("Too many ZIP entries")
+        for entry, item in enumerate(items, 1):
+            total += item.file_size
+            if total > max_mib * 1024 * 1024:
+                raise ValueError("Uncompressed ZIP exceeds --max-mib")
+            if item.flag_bits & 1 or item.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                raise ValueError("ZIP requires unencrypted stored or deflated members")
+            if item.orig_filename != item.filename:
+                raise ValueError("Ambiguous ZIP name")
+            kind = stat.S_IFMT(item.external_attr >> 16) if item.create_system == 3 else 0
+            plain = not item.is_dir() and kind in (0, stat.S_IFREG)
+            size = 0
+            data = b""
+            with archive.open(item) as member:
+                while True:
+                    chunk = member.read(65536)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if plain and item.file_size < 1024:
+                        data += chunk
+            if size != item.file_size:
+                raise ValueError("Incomplete ZIP member")
+            if plain:
+                regular += 1
+                if 0 < size < 1024:
+                    check_member(found, item.filename, entry, data, allowed)
+    return report_for(found, len(items), regular)
+
+
 def scan(raw, allow=(), max_mib=4096, max_entries=200000):
     """Read one TAR or gzip TAR from a buffered binary stream."""
     found = []
@@ -79,12 +131,7 @@ def scan(raw, allow=(), max_mib=4096, max_entries=200000):
                 continue
             with archive.extractfile(item) as member:
                 data = member.read()
-            match = POINTER.fullmatch(data.replace(b"\r\n", b"\n"))
-            if match:
-                found.append(dict(path=item.name, entry=entries,
-                                  oid=match[1].decode("ascii"),
-                                  expected_bytes=int(match[2]),
-                                  allowed=item.name in allowed))
+            check_member(found, item.name, entries, data, allowed)
         # Require both zero blocks and consume the trailer to validate gzip CRC.
         if archive.fileobj.read(512) != bytes(512):
             raise ValueError("Missing second TAR end marker")
@@ -94,29 +141,31 @@ def scan(raw, allow=(), max_mib=4096, max_entries=200000):
                 break
             if block.strip(b"\0"):
                 raise ValueError("Unexpected content after TAR end markers")
-    issues = [p for p in found if not p["allowed"]]
-    return dict(entries=entries, regular_files=regular, pointers=found,
-                unexpected=len(issues), expected_bytes=sum(p["expected_bytes"] for p in issues))
+    return report_for(found, entries, regular)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", help="TAR or gzip TAR path, or - for binary stdin")
+    parser.add_argument("--zip", action="store_true", help="read a ZIP file by path instead")
     parser.add_argument("--allow", action="append", default=[], metavar="PATH",
                         help="exact archive path of an intentional pointer (repeatable)")
     parser.add_argument("--max-mib", type=int, default=4096,
-                        help="uncompressed TAR limit in MiB (default 4096)")
+                        help="uncompressed input limit in MiB (default 4096)")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
+    if args.zip and args.archive == "-":
+        parser.error("--zip requires a file path")
     if args.max_mib <= 0:
         parser.error("--max-mib must be positive")
     try:
         with contextlib.ExitStack() as stack:
             raw = sys.stdin.buffer if args.archive == "-" else stack.enter_context(
                 open(args.archive, "rb"))
-            report = scan(raw, args.allow, args.max_mib)
+            scanner = scan_zip if args.zip else scan
+            report = scanner(raw, args.allow, args.max_mib)
     except (OSError, tarfile.TarError, ValueError, EOFError, zlib.error,
-            OverflowError, RecursionError) as exc:
+            OverflowError, RecursionError, zipfile.BadZipFile, RuntimeError) as exc:
         print("Cannot complete scan:", ascii(str(exc)), file=sys.stderr)
         return 2
     if args.json:

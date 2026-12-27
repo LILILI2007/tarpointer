@@ -8,8 +8,10 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import warnings
+import zipfile
 
-from tarpointer import scan
+from tarpointer import scan, scan_zip
 
 POINTER = (b"version https://git-lfs.github.com/spec/v1\n"
            b"oid sha256:" + b"ab" * 32 + b"\nsize 32768\n")
@@ -32,6 +34,56 @@ def pack(*pairs):
 
 def inspect(data, **options):
     return scan(io.BufferedReader(io.BytesIO(data)), **options)
+
+
+class ZipCases(unittest.TestCase):
+    def pack(self, *pairs, compression=zipfile.ZIP_DEFLATED):
+        target = io.BytesIO()
+        with warnings.catch_warnings(), zipfile.ZipFile(target, "w", compression) as archive:
+            warnings.filterwarnings("ignore", message="Duplicate name")
+            for name, content in pairs:
+                archive.writestr(name, content)
+        return target.getvalue()
+
+    def test_duplicate_entries(self):
+        data = self.pack(("a/", b""), ("a/x", b"content"), ("a/x", POINTER),
+                         ("example", POINTER), ("empty", b""))
+        result = scan_zip(io.BytesIO(data), ["example"])
+        self.assertEqual([p["entry"] for p in result["pointers"]], [3, 4])
+        self.assertEqual(result["regular_files"], 4)
+        self.assertEqual(result["expected_bytes"], 32768)
+
+    def test_symlink(self):
+        info = zipfile.ZipInfo("link")
+        info.create_system = 3
+        info.external_attr = 0o120777 << 16
+        self.assertEqual(scan_zip(io.BytesIO(self.pack((info, POINTER))))["regular_files"], 0)
+
+    def test_limits(self):
+        data = self.pack(("asset", bytes(1048577)))
+        with self.assertRaises(ValueError):
+            scan_zip(io.BytesIO(data), max_mib=1)
+        with self.assertRaises(ValueError):
+            scan_zip(io.BytesIO(data), max_entries=0)
+
+    def test_crc_large_member(self):
+        data = self.pack(("x", POINTER), ("big", b"Q"*100000), compression=zipfile.ZIP_STORED)
+        with self.assertRaises(zipfile.BadZipFile):
+            scan_zip(io.BytesIO(data.replace(b"QQQQ", b"BAD!", 1)))
+
+    def test_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "asset.zip"
+            cmd = [sys.executable, str(Path(__file__).with_name("tarpointer.py")),
+                   "--zip", "--json", path]
+            for data, code in [(self.pack(("x", POINTER)), 1), (self.pack(), 0), (b"bad", 2)]:
+                path.write_bytes(data)
+                result = subprocess.run(cmd, capture_output=True)
+                self.assertEqual(result.returncode, code, result.stderr)
+                if code != 2:
+                    self.assertEqual(json.loads(result.stdout)["unexpected"], code)
+                else:
+                    self.assertFalse(result.stdout)
 
 
 class Cases(unittest.TestCase):
