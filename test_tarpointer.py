@@ -1,6 +1,7 @@
 import gzip
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -164,8 +165,84 @@ class Cases(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "fixture"
             path.write_bytes(b"payload" * 999)
-            pointer = subprocess.check_output(["git", "lfs", "pointer", "--file=" + str(path)])
+            pointer = subprocess.check_output(
+                ["git", "lfs", "pointer", "--file=" + str(path)], cwd=folder)
             self.assertEqual(inspect(pack(("file", pointer)))["expected_bytes"], path.stat().st_size)
+            stage = Path(folder) / "stage"
+            stage.mkdir()
+            (stage / "asset").write_bytes(pointer)
+            from tarpointer import scan_directory
+            self.assertEqual(scan_directory(stage)["expected_bytes"], path.stat().st_size)
+
+
+class DirectoryTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def cli(self, code, *args):
+        result = subprocess.run([sys.executable, str(Path(__file__).with_name("tarpointer.py")),
+                                 "--directory", str(self.root), "--json", *args],
+                                capture_output=True)
+        self.assertEqual(result.returncode, code, result.stderr)
+        if code == 2:
+            self.assertFalse(result.stdout)
+        else:
+            return json.loads(result.stdout)
+
+    def test_nested_and_allowed(self):
+        folder = self.root / "模型 1"
+        folder.mkdir()
+        (folder / "a.bin").write_bytes(POINTER)
+        (self.root / ".hidden").write_bytes(POINTER)
+        (self.root / "empty").touch()
+        with (self.root / "large").open("wb") as out:
+            out.truncate(2 * 1024 * 1024)
+        result = self.cli(1, "--max-mib", "1", "--allow", ".hidden")
+        self.assertEqual((result["entries"], result["regular_files"]), (5, 4))
+        self.assertEqual(result["expected_bytes"], 32768)
+        self.assertEqual([p["path"] for p in result["pointers"]], [".hidden", "模型 1/a.bin"])
+        self.cli(0, "--allow", ".hidden", "--allow", "模型 1/a.bin")
+
+    def test_limits(self):
+        from tarpointer import scan_directory
+        (self.root / "a").touch()
+        (self.root / "b").touch()
+        with self.assertRaises(ValueError):
+            scan_directory(self.root, max_entries=1)
+        self.cli(2, "--zip")
+        self.root = self.root / "a"
+        self.cli(2)
+
+    def test_link_rejected(self):
+        folder = self.root / "target"
+        folder.mkdir()
+        link = self.root / "link"
+        if os.name == "nt":
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(folder)],
+                           check=True, capture_output=True)
+        else:
+            link.symlink_to(folder, target_is_directory=True)
+        self.cli(2)
+        self.root = link
+        self.cli(2)
+
+    def test_empty(self):
+        self.assertEqual(self.cli(0)["entries"], 0)
+
+    def test_large_files_not_opened(self):
+        from unittest.mock import patch
+        from tarpointer import scan_directory
+        (self.root / "large").write_bytes(bytes(1024))
+        with patch.object(Path, "open", side_effect=AssertionError("unexpected read")):
+            self.assertEqual(scan_directory(self.root)["regular_files"], 1)
+
+    def test_candidate_budget(self):
+        from tarpointer import scan_directory
+        (self.root / "a").write_bytes(POINTER)
+        with self.assertRaises(ValueError):
+            scan_directory(self.root, max_mib=0)
 
 
 if __name__ == "__main__":

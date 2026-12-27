@@ -6,7 +6,8 @@ sdist or source release. A clean Git checkout alone cannot tell you which
 bytes the packaging job actually used.
 
 Tarpointer scans a single uncompressed TAR or gzip TAR (.tar.gz, .tgz)
-sequentially or a ZIP file by path. No extraction, network, repository, LFS server or manifest
+sequentially, a ZIP file by path, or a staged directory. No extraction,
+network, repository, LFS server or manifest
 is needed.
 
 ## Install and run
@@ -57,6 +58,30 @@ pointer text, use `--allow data/model.bin`. Each repeated --allow matches
 one exact, case-sensitive archive name including any directory prefix.
 It covers every occurrence of that name. Allowed entries stay in JSON.
 
+## Check a staging directory before packaging
+
+When a build copies model files or media without Git metadata, check the
+actual directory that will ship. Keep the report outside the input tree.
+
+```sh
+python tarpointer.py --directory dist --json > lfs-report.json
+python tarpointer.py --directory dist --allow examples/sample.bin
+```
+
+Paths are relative to the chosen directory, with forward slashes.
+The scan visits children in name order, descending into each folder
+before moving to its next sibling. Entry numbers count files and
+subdirectories, excluding the root. Hidden names (including .git)
+are included. Each hard-linked filename counts separately.
+
+Use a trusted, stable staging tree. A symlink, Windows reparse point,
+special file or unreadable directory causes exit 2. This includes a
+linked root. The check does not protect against concurrent replacements.
+Only regular files of 1 to 1023 bytes are opened. In directory mode
+`--max-mib` limits the sum of these candidate sizes, so large assets
+do not consume the read budget. The 200,000 entry limit still applies.
+Checking a staging tree cannot detect changes made later by a packager.
+
 ## CI
 
 ```sh
@@ -85,7 +110,7 @@ occurrences, including duplicates. It does not estimate download size.
   v1 or historical Hawser header, optional ext lines, lowercase SHA-256 IDs
   and decimal sizes. Accepts CRLF or missing final newline. Documentation
   consisting entirely of a pointer will also match.
-- Skips hard links, symlinks and special entries. No recursion into packed
+- Archive mode skips link and special entries. No recursion into packed
   members. Cannot detect absent files, other placeholder formats, or verify
   that payload bytes match a Git revision.
 - Requires two TAR end blocks, zero padding only and a valid gzip trailer

@@ -1,8 +1,9 @@
-"""Find Git LFS pointer files in release archives without extracting them."""
+"""Find Git LFS pointers in staged directories or release archives."""
 import argparse
 import contextlib
 import gzip
 import json
+from pathlib import Path
 import re
 import stat
 import sys
@@ -66,6 +67,44 @@ def report_for(found, entries, regular):
     issues = [p for p in found if not p["allowed"]]
     return dict(entries=entries, regular_files=regular, pointers=found,
                 unexpected=len(issues), expected_bytes=sum(p["expected_bytes"] for p in issues))
+
+
+def scan_directory(root, allow=(), max_mib=4096, max_entries=200000):
+    """Inspect a stable directory tree without opening large files."""
+    root = Path(root)
+    allowed = set(allow)
+    found = []
+    regular = entries = total = 0
+    pending = [root]
+    while pending:
+        path = pending.pop()
+        info = path.lstat()
+        if (stat.S_ISLNK(info.st_mode) or
+                getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise ValueError(f"Linked or reparse path in directory scan: {path}")
+        if path != root:
+            entries += 1
+        if stat.S_ISDIR(info.st_mode):
+            children = []
+            for child in path.iterdir():
+                if entries + len(pending) + len(children) >= max_entries:
+                    raise ValueError("Too many directory entries")
+                children.append(child)
+            pending.extend(sorted(children, key=lambda p: p.name, reverse=True))
+            continue
+        if path == root or not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"Expected directory root and regular files: {path}")
+        regular += 1
+        if 0 < info.st_size < 1024:
+            total += info.st_size
+            if total > max_mib * 1024 * 1024:
+                raise ValueError("Directory candidate bytes exceed --max-mib")
+            with path.open("rb") as stream:
+                data = stream.read(1024)
+            if len(data) != info.st_size:
+                raise ValueError(f"File size changed during scan: {path}")
+            check_member(found, path.relative_to(root).as_posix(), entries, data, allowed)
+    return report_for(found, entries, regular)
 
 
 def scan_zip(raw, allow=(), max_mib=4096, max_entries=200000):
@@ -146,24 +185,29 @@ def scan(raw, allow=(), max_mib=4096, max_entries=200000):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("archive", help="TAR or gzip TAR path, or - for binary stdin")
-    parser.add_argument("--zip", action="store_true", help="read a ZIP file by path instead")
+    parser.add_argument("archive", help="archive or directory path, or - for TAR stdin")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--zip", action="store_true", help="read a ZIP file by path instead")
+    modes.add_argument("--directory", action="store_true", help="scan a staged directory")
     parser.add_argument("--allow", action="append", default=[], metavar="PATH",
-                        help="exact archive path of an intentional pointer (repeatable)")
+                        help="exact reported path of an intentional pointer (repeatable)")
     parser.add_argument("--max-mib", type=int, default=4096,
-                        help="uncompressed input limit in MiB (default 4096)")
+                        help="uncompressed archive or directory candidate MiB (default 4096)")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
-    if args.zip and args.archive == "-":
-        parser.error("--zip requires a file path")
+    if (args.zip or args.directory) and args.archive == "-":
+        parser.error("only TAR mode accepts stdin")
     if args.max_mib <= 0:
         parser.error("--max-mib must be positive")
     try:
-        with contextlib.ExitStack() as stack:
-            raw = sys.stdin.buffer if args.archive == "-" else stack.enter_context(
-                open(args.archive, "rb"))
-            scanner = scan_zip if args.zip else scan
-            report = scanner(raw, args.allow, args.max_mib)
+        if args.directory:
+            report = scan_directory(args.archive, args.allow, args.max_mib)
+        elif args.archive == "-":
+            report = scan(sys.stdin.buffer, args.allow, args.max_mib)
+        else:
+            with open(args.archive, "rb") as raw:
+                scanner = scan_zip if args.zip else scan
+                report = scanner(raw, args.allow, args.max_mib)
     except (OSError, tarfile.TarError, ValueError, EOFError, zlib.error,
             OverflowError, RecursionError, zipfile.BadZipFile, RuntimeError) as exc:
         print("Cannot complete scan:", ascii(str(exc)), file=sys.stderr)
