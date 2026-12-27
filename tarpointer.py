@@ -13,9 +13,9 @@ import zipfile
 
 
 POINTER = re.compile(
-    rb"version https://(?:git-lfs|hawser)\.github\.com/spec/v1\n"
-    rb"(?:ext-[0-9]+-[a-z0-9.-]+ [^\r\n]+\n)*"
-    rb"oid sha256:([a-f0-9]{64})\nsize ([0-9]{1,19})\n?"
+    rb"version (?:https://(?:git-lfs|hawser)\.github\.com/spec/v1|http://git-media\.io/v/2)\n"
+    rb"(?P<extensions>(?:ext-[0-9]-\w[\w.-]* sha256:[a-f0-9]{64}\n)*)"
+    rb"oid sha256:(?P<oid>[a-f0-9]{64})\nsize (?P<size>\+?[0-9]+)"
 )
 
 
@@ -57,10 +57,17 @@ class Limited:
 
 
 def check_member(found, path, entry, data, allowed):
-    match = POINTER.fullmatch(data.replace(b"\r\n", b"\n"))
-    if match:
-        found.append(dict(path=path, entry=entry, oid=match[1].decode("ascii"),
-                          expected_bytes=int(match[2]), allowed=path in allowed))
+    match = POINTER.fullmatch(data.strip().replace(b"\r\n", b"\n"))
+    if not match:
+        return
+    priorities = [line[4] for line in match["extensions"].splitlines()]
+    if len(set(priorities)) != len(priorities):
+        return
+    digits = match["size"].lstrip(b"+0") or b"0"
+    if len(digits) > 19 or int(digits) > 2**63 - 1:
+        return
+    found.append(dict(path=path, entry=entry, oid=match["oid"].decode("ascii"),
+                      expected_bytes=int(digits), allowed=path in allowed))
 
 
 def report_for(found, entries, regular):

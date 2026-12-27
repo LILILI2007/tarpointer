@@ -119,6 +119,27 @@ class Cases(unittest.TestCase):
         data = pack(("old", old), ("win", POINTER.replace(b"\n", b"\r\n")), ("ext", extended))
         self.assertEqual(inspect(data)["unexpected"], 3)
 
+    def test_alpha_and_outer_whitespace(self):
+        alpha = POINTER.replace(b"https://git-lfs.github.com/spec/v1", b"http://git-media.io/v/2")
+        data = pack(("alpha", alpha), ("outer", b" \n" + POINTER + b"\t "),
+                    ("internal", POINTER.replace(b"oid ", b" oid ")))
+        self.assertEqual([p["path"] for p in inspect(data)["pointers"]], ["alpha", "outer"])
+
+    def test_int64_sizes(self):
+        sizes = [b"0", b"+0001", b"0"*700 + b"25", b"9223372036854775807",
+                 b"9223372036854775808", b"-1", b"9"*700]
+        data = pack(*[(str(i), POINTER.replace(b"32768", size)) for i, size in enumerate(sizes)])
+        self.assertEqual([p["expected_bytes"] for p in inspect(data)["pointers"]],
+                         [0, 1, 25, 2**63-1])
+
+    def test_extension_priority_and_object(self):
+        ext = b"ext-0-Text_filter sha256:" + b"a"*64 + b"\n"
+        second = ext.replace(b"Text_filter", b"demo")
+        cases = [ext, ext + second, ext + second.replace(b"-0-", b"-1-"), b"ext-0-demo bad\n"]
+        data = pack(*[(str(i), POINTER.replace(b"oid ", line + b"oid "))
+                      for i, line in enumerate(cases)])
+        self.assertEqual([p["path"] for p in inspect(data)["pointers"]], ["0", "2"])
+
     def test_non_pointers(self):
         data = pack(("empty", b""), ("doc", POINTER + b"tutorial"),
                     ("partial", POINTER[:-10]), ("blob", bytes(4096)))

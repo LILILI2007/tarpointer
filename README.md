@@ -107,8 +107,13 @@ occurrences, including duplicates. It does not estimate download size.
 ## Scope
 
 - Recognizes whole regular files under 1024 bytes with the common Git LFS
-  v1 or historical Hawser header, optional ext lines, lowercase SHA-256 IDs
-  and decimal sizes. Accepts CRLF or missing final newline. Documentation
+  v1 or historical Hawser or Git Media header, lowercase SHA-256 IDs
+  and nonnegative decimal sizes up to 2^63 − 1. Accepts CRLF, ASCII
+  whitespace around the file, a leading plus on sizes or missing final
+  newline. Optional extension lines need distinct single-digit priorities,
+  ASCII names (letters, digits, underscore, then also dots or hyphens)
+  and SHA-256 IDs. This checks for placeholders, not canonical encoding.
+  Documentation
   consisting entirely of a pointer will also match.
 - Archive mode skips link and special entries. No recursion into packed
   members. Cannot detect absent files, other placeholder formats, or verify
