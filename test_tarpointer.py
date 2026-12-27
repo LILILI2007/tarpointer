@@ -1,0 +1,120 @@
+import gzip
+import io
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+
+from tarpointer import scan
+
+POINTER = (b"version https://git-lfs.github.com/spec/v1\n"
+           b"oid sha256:" + b"ab" * 32 + b"\nsize 32768\n")
+
+
+def pack(*pairs):
+    target = io.BytesIO()
+    with tarfile.open(fileobj=target, mode="w") as archive:
+        for path, content in pairs:
+            entry = tarfile.TarInfo(path)
+            if content is None:
+                entry.type = tarfile.SYMTYPE
+                entry.linkname = "unused"
+                archive.addfile(entry)
+            else:
+                entry.size = len(content)
+                archive.addfile(entry, io.BytesIO(content))
+    return target.getvalue()
+
+
+def inspect(data, **options):
+    return scan(io.BufferedReader(io.BytesIO(data)), **options)
+
+
+class Cases(unittest.TestCase):
+    def cli(self, data, code, *args):
+        result = subprocess.run([sys.executable, str(Path(__file__).with_name("tarpointer.py")),
+                                 "-", "--json", *args], input=data, capture_output=True)
+        self.assertEqual(result.returncode, code, result.stderr)
+        if code == 2:
+            self.assertFalse(result.stdout)
+            self.assertTrue(result.stderr)
+        else:
+            return json.loads(result.stdout)
+
+    def test_gzip_mixed(self):
+        name = "数据/" + "a" * 120
+        data = pack(("alias", None), ("large", bytes(130000)), (name, POINTER))
+        result = self.cli(gzip.compress(data), 1)
+        self.assertEqual(result["regular_files"], 2)
+        self.assertEqual(result["pointers"], [dict(path=name, entry=3, oid="ab"*32,
+                         expected_bytes=32768, allowed=False)])
+
+    def test_allow_exact(self):
+        data = pack(("dir/x", POINTER), ("dir/y", POINTER))
+        result = self.cli(data, 1, "--allow", "dir/x", "--allow", "dir/*")
+        self.assertEqual(result["expected_bytes"], 32768)
+        self.assertTrue(self.cli(data, 0, "--allow", "dir/x",
+                                 "--allow", "dir/y")["pointers"][1]["allowed"])
+
+    def test_line_endings_and_extensions(self):
+        old = POINTER.replace(b"git-lfs", b"hawser")
+        extended = POINTER.replace(b"oid ", b"ext-0-demo sha256:" + b"a"*64 + b"\noid ")
+        data = pack(("old", old), ("win", POINTER.replace(b"\n", b"\r\n")), ("ext", extended))
+        self.assertEqual(inspect(data)["unexpected"], 3)
+
+    def test_non_pointers(self):
+        data = pack(("empty", b""), ("doc", POINTER + b"tutorial"),
+                    ("partial", POINTER[:-10]), ("blob", bytes(4096)))
+        self.assertEqual(self.cli(data, 0)["unexpected"], 0)
+
+    def test_duplicates(self):
+        self.assertEqual(inspect(pack(("a", POINTER), ("a", POINTER)))["expected_bytes"], 65536)
+
+    def test_truncated(self):
+        data = pack(("x", POINTER))
+        for invalid in [b"", b"hello", data[:1024], data[:1536], gzip.compress(data)[:-3]]:
+            self.cli(invalid, 2)
+
+    def test_header_corruption(self):
+        data = bytearray(pack(("x", b"x"), ("y", POINTER)))
+        data[1024] ^= 1
+        self.cli(data, 2)
+
+    def test_bad_crc(self):
+        data = bytearray(gzip.compress(pack(("a", POINTER))))
+        data[-8] ^= 1
+        self.cli(data, 2)
+
+    def test_chunked(self):
+        class TinyReads(io.BytesIO):
+            def readinto(self, buf):
+                return super().readinto(memoryview(buf)[:1])
+
+        raw = TinyReads(gzip.compress(pack(("a", POINTER))))
+        self.assertEqual(scan(io.BufferedReader(raw))["unexpected"], 1)
+
+    def test_trailing(self):
+        self.cli(pack() + pack(("x", POINTER)), 2)
+
+    def test_limits(self):
+        self.cli(gzip.compress(pack(("large", bytes(1100000)))), 2, "--max-mib", "1")
+        with self.assertRaises(ValueError):
+            inspect(pack(("a", b""), ("b", b"")), max_entries=1)
+
+    def test_git_lfs(self):
+        if not shutil.which("git") or subprocess.run(
+                ["git", "lfs", "version"], capture_output=True).returncode:
+            self.skipTest("Git LFS unavailable")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "fixture"
+            path.write_bytes(b"payload" * 999)
+            pointer = subprocess.check_output(["git", "lfs", "pointer", "--file=" + str(path)])
+            self.assertEqual(inspect(pack(("file", pointer)))["expected_bytes"], path.stat().st_size)
+
+
+if __name__ == "__main__":
+    unittest.main()
