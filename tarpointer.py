@@ -190,11 +190,39 @@ def scan(raw, allow=(), max_mib=4096, max_entries=200000):
     return report_for(found, entries, regular)
 
 
+def scan_tar_member(raw, name, allow=(), max_mib=4096, max_entries=200000):
+    """Scan exactly one named TAR or gzip TAR in a seekable ZIP."""
+    with zipfile.ZipFile(raw) as archive:
+        items = archive.infolist()
+        if len(items) > max_entries:
+            raise ValueError("Too many ZIP entries")
+        matches = [item for item in items if name in (item.filename, item.orig_filename)]
+        if len(matches) != 1:
+            raise ValueError("Expected exactly one matching TAR member")
+        item = matches[0]
+        kind = stat.S_IFMT(item.external_attr >> 16) if item.create_system == 3 else 0
+        if (not name or item.filename != item.orig_filename or item.is_dir()
+                or kind not in (0, stat.S_IFREG)):
+            raise ValueError("Expected a regular ZIP member with an unambiguous name")
+        if item.flag_bits & 1 or item.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            raise ValueError("Expected an unencrypted stored or deflated TAR member")
+        if item.file_size > max_mib * 1024 * 1024:
+            raise ValueError("Selected ZIP member exceeds --max-mib")
+        with archive.open(item) as member:
+            report = scan(member, allow, max_mib, max_entries)
+            if member.read(1) or member.tell() != item.file_size:
+                raise ValueError("Incomplete ZIP member")
+        report["tar_member"] = name
+        return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", help="archive or directory path, or - for TAR stdin")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--zip", action="store_true", help="read a ZIP file by path instead")
+    modes.add_argument("--tar-member", metavar="NAME",
+                       help="scan one exact TAR or gzip TAR member of a ZIP file")
     modes.add_argument("--directory", action="store_true", help="scan a staged directory")
     parser.add_argument("--allow", action="append", default=[], metavar="PATH",
                         help="exact reported path of an intentional pointer (repeatable)")
@@ -202,7 +230,7 @@ def main():
                         help="uncompressed archive or directory candidate MiB (default 4096)")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
-    if (args.zip or args.directory) and args.archive == "-":
+    if (args.zip or args.directory or args.tar_member is not None) and args.archive == "-":
         parser.error("only TAR mode accepts stdin")
     if args.max_mib <= 0:
         parser.error("--max-mib must be positive")
@@ -213,8 +241,11 @@ def main():
             report = scan(sys.stdin.buffer, args.allow, args.max_mib)
         else:
             with open(args.archive, "rb") as raw:
-                scanner = scan_zip if args.zip else scan
-                report = scanner(raw, args.allow, args.max_mib)
+                if args.tar_member is not None:
+                    report = scan_tar_member(raw, args.tar_member, args.allow, args.max_mib)
+                else:
+                    scanner = scan_zip if args.zip else scan
+                    report = scanner(raw, args.allow, args.max_mib)
     except (OSError, tarfile.TarError, ValueError, EOFError, zlib.error,
             OverflowError, RecursionError, zipfile.BadZipFile, RuntimeError) as exc:
         print("Cannot complete scan:", ascii(str(exc)), file=sys.stderr)
@@ -222,6 +253,8 @@ def main():
     if args.json:
         print(json.dumps(report, indent=2))
     else:
+        if "tar_member" in report:
+            print("TAR member:", ascii(report["tar_member"]))
         for row in report["pointers"]:
             status = "allowed" if row["allowed"] else "pointer"
             print(status, ascii(row["path"]), row["expected_bytes"], "bytes")

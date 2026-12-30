@@ -12,7 +12,7 @@ import unittest
 import warnings
 import zipfile
 
-from tarpointer import scan, scan_zip
+from tarpointer import scan, scan_zip, scan_tar_member
 
 POINTER = (b"version https://git-lfs.github.com/spec/v1\n"
            b"oid sha256:" + b"ab" * 32 + b"\nsize 32768\n")
@@ -45,6 +45,42 @@ class ZipCases(unittest.TestCase):
             for name, content in pairs:
                 archive.writestr(name, content)
         return target.getvalue()
+
+    def test_inner_tar(self):
+        data = pack(("package/a", POINTER), ("package/b", b"ok"))
+        for payload in (data, gzip.compress(data)):
+            raw = self.pack(("other", POINTER), ("dist/p.tgz", payload))
+            result = scan_tar_member(io.BytesIO(raw), "dist/p.tgz", ["package/a"])
+            self.assertEqual(result["tar_member"], "dist/p.tgz")
+            self.assertEqual(result["entries"], 2)
+            self.assertEqual(result["unexpected"], 0)
+            self.assertEqual(result["pointers"][0]["path"], "package/a")
+            self.assertEqual(scan_tar_member(io.BytesIO(raw), "dist/p.tgz")["unexpected"], 1)
+
+    def test_inner_requires_unique_regular_file(self):
+        data = pack(("a", POINTER))
+        info = zipfile.ZipInfo("p")
+        info.create_system = 3
+        info.external_attr = 0o120777 << 16
+        for raw in (self.pack(("p", data), ("p", data)), self.pack(("P", data)),
+                    self.pack((info, data))):
+            with self.assertRaises(ValueError):
+                scan_tar_member(io.BytesIO(raw), "p")
+
+    def test_inner_limits(self):
+        data = pack(("a", bytes(1048577)))
+        for payload in (data, gzip.compress(data)):
+            with self.assertRaises(ValueError):
+                scan_tar_member(io.BytesIO(self.pack(("p", payload))), "p", max_mib=1)
+        with self.assertRaises(ValueError):
+            scan_tar_member(io.BytesIO(self.pack(("p", pack(("a", b""), ("b", b""))))),
+                            "p", max_entries=1)
+
+    def test_inner_corrupt(self):
+        data = gzip.compress(pack(("a", POINTER)))
+        raw = self.pack(("p", data[:-8] + bytes(8)))
+        with self.assertRaises(gzip.BadGzipFile):
+            scan_tar_member(io.BytesIO(raw), "p")
 
     def test_duplicate_entries(self):
         data = self.pack(("a/", b""), ("a/x", b"content"), ("a/x", POINTER),

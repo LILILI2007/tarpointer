@@ -58,6 +58,28 @@ pointer text, use `--allow data/model.bin`. Each repeated --allow matches
 one exact, case-sensitive archive name including any directory prefix.
 It covers every occurrence of that name. Allowed entries stay in JSON.
 
+## Check a package inside a CI artifact ZIP
+
+If the ZIP wraps a packed npm package or Python source distribution,
+select the exact member to stream without extracting either archive.
+
+~~~sh
+python tarpointer.py build.zip --tar-member dist/app-1.0.0.tgz --json
+python tarpointer.py build.zip --tar-member dist/app-1.0.0.tgz --allow package/test/example.bin
+~~~
+
+This mode scans only the named TAR or gzip TAR. It skips siblings.
+The member name is case-sensitive and must occur exactly once as a
+regular, unencrypted stored or deflated member. A missing, duplicate
+or unreadable selection gives exit 2. JSON adds tar_member. Counts,
+pointer paths and --allow refer to the inner TAR. Run separately for
+each package. Use --zip separately to check the outer level.
+
+The entry cap applies independently to the ZIP directory and inner TAR.
+The MiB limit applies independently to the selected member after ZIP
+decompression and to its TAR stream after any gzip decompression.
+Use trusted artifacts. The ZIP directory is loaded before checking limits.
+
 ## Check a staging directory before packaging
 
 When a build copies model files or media without Git metadata, check the
@@ -115,7 +137,7 @@ occurrences, including duplicates. It does not estimate download size.
   and SHA-256 IDs. This checks for placeholders, not canonical encoding.
   Documentation
   consisting entirely of a pointer will also match.
-- Archive mode skips link and special entries. No recursion into packed
+- Archive mode skips link and special entries. Except for --tar-member, no recursion into packed
   members. Cannot detect absent files, other placeholder formats, or verify
   that payload bytes match a Git revision.
 - Requires two TAR end blocks, zero padding only and a valid gzip trailer
