@@ -37,7 +37,40 @@ def inspect(data, **options):
     return scan(io.BufferedReader(io.BytesIO(data)), **options)
 
 
+class AssetCases(unittest.TestCase):
+    def test_required_tar(self):
+        data = pack(("ok", bytes(4096)), ("a", b""), ("b", None),
+                    ("c", POINTER), ("d", b"x"), ("d", None))
+        result = inspect(data, allow=["c"], require_asset=["ok", "a", "b", "c", "d", "D", "D"])
+        self.assertEqual(result["unexpected"], 0)
+        self.assertEqual(result["asset_failures"], [
+            dict(path="a", reason="empty"), dict(path="b", reason="nonregular"),
+            dict(path="c", reason="pointer"), dict(path="d", reason="duplicate"),
+            dict(path="D", reason="missing")])
+        self.assertNotIn("asset_failures", inspect(data))
+        with self.assertRaises(ValueError):
+            inspect(data, require_asset=[""])
+
+    def test_required_directory(self):
+        from tarpointer import scan_directory
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root) / "data"
+            folder.mkdir()
+            (folder / "model").write_bytes(bytes(3000))
+            result = scan_directory(root, require_asset=["data/model", "data"])
+            self.assertEqual(result["asset_failures"], [dict(path="data", reason="nonregular")])
+
+
 class ZipCases(unittest.TestCase):
+    def test_required_zip(self):
+        data = self.pack(("a", b"x"), ("a", b"y"), ("b", POINTER),
+                         ("pkg.tgz", gzip.compress(pack(("model", b"abc")))))
+        result = scan_zip(io.BytesIO(data), require_asset=["a", "b"])
+        self.assertEqual(result["asset_failures"], [
+            dict(path="a", reason="duplicate"), dict(path="b", reason="pointer")])
+        result = scan_tar_member(io.BytesIO(data), "pkg.tgz", require_asset=["model", "a"])
+        self.assertEqual(result["asset_failures"], [dict(path="a", reason="missing")])
+
     def pack(self, *pairs, compression=zipfile.ZIP_DEFLATED):
         target = io.BytesIO()
         with warnings.catch_warnings(), zipfile.ZipFile(target, "w", compression) as archive:

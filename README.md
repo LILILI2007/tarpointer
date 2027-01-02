@@ -58,6 +58,30 @@ pointer text, use `--allow data/model.bin`. Each repeated --allow matches
 one exact, case-sensitive archive name including any directory prefix.
 It covers every occurrence of that name. Allowed entries stay in JSON.
 
+## Require assets that must ship
+
+A package can contain no pointers because the build omitted the data
+entirely. Check each critical path in the finished package. For example,
+if npm should include a model and vocabulary, run
+
+~~~sh
+python tarpointer.py package.tgz --require-asset package/data/model.bin --require-asset package/data/vocab.txt --json
+~~~
+
+Use exact, case-sensitive names with the archive prefix. For a directory,
+use slash-separated paths relative to its root. With --tar-member, name
+files inside the selected TAR. Each required path must occur exactly once
+as a nonempty regular file without a recognized pointer. This requirement
+still applies to allowed pointers. Repeating an identical requirement has
+no effect. This checks presence and basic file type only. A truncated or
+incorrect nonempty payload can pass.
+
+When requirements are supplied, JSON adds asset_failures with a path
+and reason for each failure (missing, duplicate, nonregular, empty or
+pointer). Duplicate takes precedence. The unexpected and expected_bytes
+fields still describe pointers only. An empty asset_failures array means
+all required assets passed. Directory scan errors still exit 2.
+
 ## Check a package inside a CI artifact ZIP
 
 If the ZIP wraps a packed npm package or Python source distribution,
@@ -117,8 +141,8 @@ scan the artifact produced by your existing workflow instead.
 
 | Exit | Meaning |
 | --- | --- |
-| 0 | Scan completed without unexpected pointers |
-| 1 | Review one or more unexpected pointers |
+| 0 | Scan completed without unexpected pointers or failed asset requirements |
+| 1 | Review unexpected pointers or failed asset requirements |
 | 2 | Invalid input, incomplete scan or limit exceeded. Discard any prior report. |
 
 JSON includes entries, regular_files, pointers, unexpected and expected_bytes.
@@ -138,7 +162,7 @@ occurrences, including duplicates. It does not estimate download size.
   Documentation
   consisting entirely of a pointer will also match.
 - Archive mode skips link and special entries. Except for --tar-member, no recursion into packed
-  members. Cannot detect absent files, other placeholder formats, or verify
+  members. Cannot detect unspecified missing files, other placeholder formats, or verify
   that payload bytes match a Git revision.
 - Requires two TAR end blocks, zero padding only and a valid gzip trailer
   when compressed. xz and bzip2 are outside scope.

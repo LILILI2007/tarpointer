@@ -70,15 +70,43 @@ def check_member(found, path, entry, data, allowed):
                       expected_bytes=int(digits), allowed=path in allowed))
 
 
-def report_for(found, entries, regular):
+class RequiredAssets:
+    def __init__(self, names):
+        self.state = dict.fromkeys(names, "missing")
+        if "" in self.state:
+            raise ValueError("Expected a nonempty asset path")
+
+    def observe(self, name, regular, size):
+        if name not in self.state:
+            return
+        if self.state[name] != "missing":
+            self.state[name] = "duplicate"
+        elif not regular:
+            self.state[name] = "nonregular"
+        else:
+            self.state[name] = None if size else "empty"
+
+    def failures(self, pointers):
+        for item in pointers:
+            name = item["path"]
+            if name in self.state and self.state[name] is None:
+                self.state[name] = "pointer"
+        return [dict(path=name, reason=value) for name, value in self.state.items() if value]
+
+
+def report_for(found, entries, regular, assets):
     issues = [p for p in found if not p["allowed"]]
-    return dict(entries=entries, regular_files=regular, pointers=found,
-                unexpected=len(issues), expected_bytes=sum(p["expected_bytes"] for p in issues))
+    report = dict(entries=entries, regular_files=regular, pointers=found,
+                  unexpected=len(issues), expected_bytes=sum(p["expected_bytes"] for p in issues))
+    if assets.state:
+        report["asset_failures"] = assets.failures(found)
+    return report
 
 
-def scan_directory(root, allow=(), max_mib=4096, max_entries=200000):
+def scan_directory(root, allow=(), max_mib=4096, max_entries=200000, *, require_asset=()):
     """Inspect a stable directory tree without opening large files."""
     root = Path(root)
+    assets = RequiredAssets(require_asset)
     allowed = set(allow)
     found = []
     regular = entries = total = 0
@@ -91,6 +119,8 @@ def scan_directory(root, allow=(), max_mib=4096, max_entries=200000):
             raise ValueError(f"Linked or reparse path in directory scan: {path}")
         if path != root:
             entries += 1
+            if assets.state:
+                assets.observe(path.relative_to(root).as_posix(), stat.S_ISREG(info.st_mode), info.st_size)
         if stat.S_ISDIR(info.st_mode):
             children = []
             for child in path.iterdir():
@@ -111,12 +141,13 @@ def scan_directory(root, allow=(), max_mib=4096, max_entries=200000):
             if len(data) != info.st_size:
                 raise ValueError(f"File size changed during scan: {path}")
             check_member(found, path.relative_to(root).as_posix(), entries, data, allowed)
-    return report_for(found, entries, regular)
+    return report_for(found, entries, regular, assets)
 
 
-def scan_zip(raw, allow=(), max_mib=4096, max_entries=200000):
+def scan_zip(raw, allow=(), max_mib=4096, max_entries=200000, *, require_asset=()):
     found = []
     regular = total = 0
+    assets = RequiredAssets(require_asset)
     allowed = set(allow)
     with zipfile.ZipFile(raw) as archive:
         items = archive.infolist()
@@ -132,6 +163,7 @@ def scan_zip(raw, allow=(), max_mib=4096, max_entries=200000):
                 raise ValueError("Ambiguous ZIP name")
             kind = stat.S_IFMT(item.external_attr >> 16) if item.create_system == 3 else 0
             plain = not item.is_dir() and kind in (0, stat.S_IFREG)
+            assets.observe(item.filename, plain, item.file_size)
             size = 0
             data = b""
             with archive.open(item) as member:
@@ -148,13 +180,14 @@ def scan_zip(raw, allow=(), max_mib=4096, max_entries=200000):
                 regular += 1
                 if 0 < size < 1024:
                     check_member(found, item.filename, entry, data, allowed)
-    return report_for(found, len(items), regular)
+    return report_for(found, len(items), regular, assets)
 
 
-def scan(raw, allow=(), max_mib=4096, max_entries=200000):
+def scan(raw, allow=(), max_mib=4096, max_entries=200000, *, require_asset=()):
     """Read one TAR or gzip TAR from a buffered binary stream."""
     found = []
     regular = entries = 0
+    assets = RequiredAssets(require_asset)
     allowed = set(allow)
     header = raw.read(2)
     raw = Prefixed(header, raw)
@@ -170,6 +203,7 @@ def scan(raw, allow=(), max_mib=4096, max_entries=200000):
                 raise ValueError("Too many TAR entries")
             if item.size < 0:
                 raise ValueError("Negative entry size")
+            assets.observe(item.name, item.isfile(), item.size)
             if not item.isfile():
                 continue
             regular += 1
@@ -187,10 +221,10 @@ def scan(raw, allow=(), max_mib=4096, max_entries=200000):
                 break
             if block.strip(b"\0"):
                 raise ValueError("Unexpected content after TAR end markers")
-    return report_for(found, entries, regular)
+    return report_for(found, entries, regular, assets)
 
 
-def scan_tar_member(raw, name, allow=(), max_mib=4096, max_entries=200000):
+def scan_tar_member(raw, name, allow=(), max_mib=4096, max_entries=200000, *, require_asset=()):
     """Scan exactly one named TAR or gzip TAR in a seekable ZIP."""
     with zipfile.ZipFile(raw) as archive:
         items = archive.infolist()
@@ -209,7 +243,7 @@ def scan_tar_member(raw, name, allow=(), max_mib=4096, max_entries=200000):
         if item.file_size > max_mib * 1024 * 1024:
             raise ValueError("Selected ZIP member exceeds --max-mib")
         with archive.open(item) as member:
-            report = scan(member, allow, max_mib, max_entries)
+            report = scan(member, allow, max_mib, max_entries, require_asset=require_asset)
             if member.read(1) or member.tell() != item.file_size:
                 raise ValueError("Incomplete ZIP member")
         report["tar_member"] = name
@@ -224,6 +258,8 @@ def main():
     modes.add_argument("--tar-member", metavar="NAME",
                        help="scan one exact TAR or gzip TAR member of a ZIP file")
     modes.add_argument("--directory", action="store_true", help="scan a staged directory")
+    parser.add_argument("--require-asset", action="append", default=[], metavar="PATH",
+                        help="require a unique nonempty regular file without a pointer (repeatable)")
     parser.add_argument("--allow", action="append", default=[], metavar="PATH",
                         help="exact reported path of an intentional pointer (repeatable)")
     parser.add_argument("--max-mib", type=int, default=4096,
@@ -236,16 +272,16 @@ def main():
         parser.error("--max-mib must be positive")
     try:
         if args.directory:
-            report = scan_directory(args.archive, args.allow, args.max_mib)
+            report = scan_directory(args.archive, args.allow, args.max_mib, require_asset=args.require_asset)
         elif args.archive == "-":
-            report = scan(sys.stdin.buffer, args.allow, args.max_mib)
+            report = scan(sys.stdin.buffer, args.allow, args.max_mib, require_asset=args.require_asset)
         else:
             with open(args.archive, "rb") as raw:
                 if args.tar_member is not None:
-                    report = scan_tar_member(raw, args.tar_member, args.allow, args.max_mib)
+                    report = scan_tar_member(raw, args.tar_member, args.allow, args.max_mib, require_asset=args.require_asset)
                 else:
                     scanner = scan_zip if args.zip else scan
-                    report = scanner(raw, args.allow, args.max_mib)
+                    report = scanner(raw, args.allow, args.max_mib, require_asset=args.require_asset)
     except (OSError, tarfile.TarError, ValueError, EOFError, zlib.error,
             OverflowError, RecursionError, zipfile.BadZipFile, RuntimeError) as exc:
         print("Cannot complete scan:", ascii(str(exc)), file=sys.stderr)
@@ -255,12 +291,14 @@ def main():
     else:
         if "tar_member" in report:
             print("TAR member:", ascii(report["tar_member"]))
+        for failure in report.get("asset_failures", []):
+            print("asset", failure["reason"], ascii(failure["path"]))
         for row in report["pointers"]:
             status = "allowed" if row["allowed"] else "pointer"
             print(status, ascii(row["path"]), row["expected_bytes"], "bytes")
         print(f"{report['regular_files']} regular files, {report['unexpected']} unexpected "
               f"pointers ({report['expected_bytes']} declared bytes)")
-    return int(bool(report["unexpected"]))
+    return int(bool(report["unexpected"] or report.get("asset_failures")))
 
 
 if __name__ == "__main__":
